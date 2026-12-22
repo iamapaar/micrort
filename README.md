@@ -107,4 +107,4 @@ Claude Code assisted in building MicroRT.
 ## License
 
 MIT, see [LICENSE](LICENSE). MicroRT is a patch for [llama.cpp](https://github.com/ggml-org/llama.cpp), which is
-also MIT-licensed.
+also MIT-licensed (see [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES)).

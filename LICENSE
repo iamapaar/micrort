@@ -19,8 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
----
-MicroRT is built into llama.cpp (https://github.com/ggml-org/llama.cpp), which is
-MIT-licensed, Copyright (c) 2023-2026 The ggml authors. The context lines in
-patches/micrort-hooks.patch come from llama.cpp under that license.
