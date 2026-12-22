@@ -1,0 +1,598 @@
+#!/usr/bin/env bash
+# micrort -- install and run MicroRT, an accelerator for llama.cpp on AMD RDNA2 GPUs (gfx1030-1036).
+#
+# MicroRT adds three kernels to llama.cpp's HIP backend (sources in src/ggml-cuda/, hooks in patches/micrort-hooks.patch):
+#   1. K-quant prompt matmul (Q4_K/Q5_K/Q6_K)     -> shorter waits while a prompt is read
+#   2. flash-attention prefill (head size 128/256) -> shorter waits at long context
+#   3. q8_0-KV decode attention (head size 128)   -> replies slow down far less as the chat grows
+# Everything else (other GPUs, other shapes) runs stock llama.cpp code. MicroRT is on when GGML_MICRORT=1; with
+# GGML_MICRORT=0 the same binary is stock llama.cpp, which is what `micrort bench` / `compare` measure against.
+set -euo pipefail
+
+VERSION=v0.1.0
+LLAMA_REPO=https://github.com/ggml-org/llama.cpp
+LLAMA_COMMIT=0e66caddc718cfabf35b7c04c4097a8cfa26eb4e    # the llama.cpp version the hooks patch was written against
+MICRORT_BRANCH=${MICRORT_BRANCH:-main}                    # branch `micrort update` pulls MicroRT itself from
+HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+PREFIX=${MICRORT_PREFIX:-$HOME/.local/share/micrort}
+# one folder per llama.cpp version (versions/<commit>); 'current' links to the active one, so update/rollback only
+# flip a link (build folders cannot be moved: the binaries find their libraries by absolute path)
+VDIR=${MICRORT_VERSION_DIR:-$PREFIX/current}
+BIN=$VDIR/build/bin
+LINK_DIR=${MICRORT_LINK_DIR:-$HOME/.local/bin}
+
+die()  { echo "micrort: $*" >&2; exit 1; }
+info() { echo "micrort: $*"; }
+
+usage() {
+    cat <<EOF
+micrort $VERSION -- llama.cpp accelerator for AMD RDNA2 GPUs (gfx1030-1036)
+
+getting started:
+  micrort install                 find ROCm and your GPU, download llama.cpp, apply MicroRT, build (~10 min)
+  micrort check   MODEL.gguf      which MicroRT kernels this model uses + accuracy vs stock (~1 min)
+  micrort compare MODEL.gguf      stock vs MicroRT side by side: a document chat, time to first word, reply speed
+  micrort chat    MODEL.gguf      chat in the terminal (MicroRT on)
+  micrort serve   MODEL.gguf      OpenAI-compatible server + web chat on http://localhost:8080 (MicroRT on)
+
+options (all optional):
+  --stock                 chat/serve with MicroRT off (plain llama.cpp), for your own comparisons
+  --kv auto|q8_0|f16      chat memory format. auto (default): q8_0 when this model can use kernel 3, else f16
+  --ctx N                 context length (chat/serve default: the most that fits in your GPU; compare 32768)
+  --port N                serve port (default 8080)
+  -- ARGS...              chat/serve: anything after -- goes straight to llama-cli / llama-server
+  compare: --prompt-file FILE (default: a ~10k-token sample of llama.cpp docs), --turns N (5), --max-tokens N (200),
+           --save DIR (keep both full conversations as stock.md / micrort.md, to read the replies side by side)
+  bench MODEL.gguf [--depths 0,8192,16384]   raw prompt/reply speeds (llama-bench), stock vs MicroRT
+  --allow-cpu             run a model that does not fit in the GPU anyway (some layers on the CPU: much slower)
+  install: --rocm DIR, --arch gfx10xx, --src DIR (copy llama.cpp from a local checkout; it is never modified), -j N,
+           --pinned (newest llama.cpp tested with this MicroRT release instead of the newest llama.cpp)
+
+keeping up with llama.cpp:
+  micrort update [MODEL.gguf]     1) update MicroRT itself (new patch, fixes); 2) build the newest llama.cpp + MicroRT next
+                                  to the current one (or the newest tested one if the newest conflicts); switch only if it
+                                  builds and passes 'check' on MODEL (default: the model you last checked)
+                                  --micrort-only / --llama-only to do one of the two
+  micrort rollback                go back to the previous version
+  micrort version                 which llama.cpp version is active
+
+other:
+  micrort server|cli [--stock] -- ARGS...     plain llama-server / llama-cli with MicroRT on (no defaults added)
+  micrort env                                 the GGML_MICRORT* switches
+  micrort uninstall                           remove $PREFIX and the micrort link (asks first)
+EOF
+}
+
+# The build links ROCm by rpath; a stale LD_LIBRARY_PATH or an HSA_OVERRIDE_GFX_VERSION from another setup can load the
+# wrong runtime or misreport the GPU, so the run commands clear them.
+clean_env() { unset LD_LIBRARY_PATH HSA_OVERRIDE_GFX_VERSION; }
+
+need_built() {
+    [ -x "$BIN/llama-server" ] && [ -f "$VDIR/install.env" ] || die "not installed yet: run 'micrort install' first"
+    # shellcheck disable=SC1091
+    . "$VDIR/install.env"    # BUILT_COMMIT ROCM ARCH SRC
+}
+
+default_jobs() { local j=$(( $(nproc) / 2 )); [ "$j" -lt 1 ] && j=1; [ "$j" -gt 8 ] && j=8; echo "$j"; }   # HIP builds use a lot of RAM per job
+latest_commit() { git ls-remote "$LLAMA_REPO" refs/heads/master 2>/dev/null | cut -f1; }
+
+# ---------------------------------------------------------------------------------------------------------- install
+
+find_rocm() {   # explicit > ROCM_PATH > hipcc on PATH > /opt/rocm > a pip-installed ROCm SDK in a venv under $HOME
+    local r=${1:-${ROCM_PATH:-}} c
+    if [ -z "$r" ] && command -v hipcc >/dev/null; then r=$(dirname "$(dirname "$(readlink -f "$(command -v hipcc)")")"); fi
+    [ -z "$r" ] && [ -x /opt/rocm/llvm/bin/clang ] && r=/opt/rocm
+    if [ -z "$r" ]; then
+        for c in "$HOME"/venvs/*/lib/python3*/site-packages/_rocm_sdk_devel "$HOME"/.venv*/lib/python3*/site-packages/_rocm_sdk_devel \
+                 "$HOME"/*/.venv/lib/python3*/site-packages/_rocm_sdk_devel; do
+            [ -x "$c/llvm/bin/clang" ] && { r=$c; break; }
+        done
+    fi
+    [ -n "$r" ] && [ -x "$r/llvm/bin/clang" ] || die "ROCm not found. Install ROCm (https://rocm.docs.amd.com), or pass --rocm DIR (the folder that contains llvm/bin/clang)"
+    echo "$r"
+}
+
+detect_arch() {
+    local rocm=$1 a="" t
+    for t in "$rocm/bin/rocm_agent_enumerator" "$rocm/bin/rocminfo" "$(command -v rocminfo || true)"; do
+        [ -n "$t" ] && [ -x "$t" ] || continue
+        a=$(clean_env; "$t" 2>/dev/null | grep -oE 'gfx[0-9a-f]+' | grep -v '^gfx000$' | head -1 || true)
+        [ -n "$a" ] && break
+    done
+    echo "$a"
+}
+
+is_rdna2() { [[ $1 =~ ^gfx103[0-6]$ ]]; }
+
+need_tools() {
+    local t miss=()
+    for t in git cmake make python3 c++; do command -v $t >/dev/null || miss+=("$t"); done
+    [ ${#miss[@]} -eq 0 ] || die "missing tools: ${miss[*]}. On Ubuntu: sudo apt install git cmake build-essential python3"
+}
+
+# identifies the MicroRT code a build used: kernel sources + hooks patch
+patch_sha() { cat "$HERE/patches/micrort-hooks.patch" "$HERE"/src/ggml-cuda/* | sha256sum | cut -c1-12; }
+
+# llama.cpp commits this patch is known to apply to, build on and pass the tests on (newest last); kept up to date
+# by MicroRT releases, which `micrort update` pulls in
+known_good() { grep -oE '^[0-9a-f]{40}' "$HERE/patches/known-good.txt" 2>/dev/null || echo "$LLAMA_COMMIT"; }
+newest_known_good() { known_good | tail -1; }
+
+# apply_patch DIR PATCH COMMIT: exact apply; else a 3-way merge; else GNU patch with fuzz (handles llama.cpp
+# editing a line right next to a MicroRT hook, e.g. a new #include beside ours). The build and `check` that follow
+# are what catch a wrong result, which is why `update` switches only after both pass.
+apply_patch() {
+    local dst=$1 patch=$2 commit=$3
+    if git -C "$dst" apply --check "$patch" 2>/dev/null; then
+        git -C "$dst" apply "$patch"; info "      MicroRT hooks applied"; return 0
+    fi
+    git -C "$dst" fetch --quiet --depth 1 origin "$LLAMA_COMMIT" 2>/dev/null || true
+    if git -C "$dst" apply -3 "$patch" > /dev/null 2>&1; then
+        info "      MicroRT hooks applied with a 3-way merge (llama.cpp changed near MicroRT's hooks)"; return 0
+    fi
+    git -C "$dst" checkout --quiet --force "$commit" 2>/dev/null; git -C "$dst" clean -fdq 2>/dev/null || true
+    # fuzz: lets the 3 lines around a hook differ (llama.cpp often adds an #include next to MicroRT's)
+    if command -v patch >/dev/null && (cd "$dst" && patch -p1 -F3 --dry-run -s -f < "$patch" > /dev/null 2>&1); then
+        (cd "$dst" && patch -p1 -F3 -s -f --no-backup-if-mismatch < "$patch" > /dev/null)
+        info "      MicroRT hooks applied with fuzz (llama.cpp edited lines next to MicroRT's hooks; the build and check below confirm it)"; return 0
+    fi
+    echo "micrort: the MicroRT hooks patch conflicts with llama.cpp ${commit:0:7}: llama.cpp changed the code MicroRT hooks into" >&2
+    return 1
+}
+
+# build_version COMMIT ROCM ARCH JOBS [SRC] [NAME]: llama.cpp at COMMIT + MicroRT (hooks patch, then the kernel sources), built in $PREFIX/versions/NAME
+# (default NAME: the commit).
+# Returns non-zero with a message instead of exiting, so `update` can keep the current version when this fails.
+build_version() {
+    local commit=$1 rocm=$2 arch=$3 jobs=$4 src=${5:-} name=${6:-${1:0:12}} v dst bld patch=$HERE/patches/micrort-hooks.patch
+    v=$PREFIX/versions/$name; dst=$v/llama.cpp; bld=$v/build
+    rm -rf -- "$v"; mkdir -p "$v"
+    if [ -n "$src" ]; then
+        info "      copying llama.cpp from $src (your checkout is not modified)"
+        git clone --quiet --no-checkout "$(readlink -f "$src")" "$dst" || { echo "micrort: copy failed" >&2; return 1; }
+    else
+        info "      downloading llama.cpp ${commit:0:7} (~40 MB)"
+        git init --quiet "$dst"; git -C "$dst" remote add origin "$LLAMA_REPO"
+        git -C "$dst" fetch --quiet --depth 1 origin "$commit" || { echo "micrort: download failed (network?)" >&2; return 1; }
+    fi
+    git -C "$dst" checkout --quiet --force "$commit" 2>/dev/null || { echo "micrort: llama.cpp ${commit:0:7} not found" >&2; return 1; }
+    apply_patch "$dst" "$patch" "$commit" || return 1
+    cp "$HERE"/src/ggml-cuda/* "$dst/ggml/src/ggml-cuda/" || { echo "micrort: cannot copy the MicroRT sources" >&2; return 1; }
+    info "      building with $jobs jobs (about 10 minutes; log: $v/build.log)"
+    cmake -S "$dst" -B "$bld" -DCMAKE_BUILD_TYPE=Release -DGGML_HIP=ON -DGPU_TARGETS="$arch" \
+        -DCMAKE_HIP_COMPILER="$rocm/llvm/bin/clang" -DCMAKE_PREFIX_PATH="$rocm" -DLLAMA_CURL=OFF > "$v/cmake.log" 2>&1 \
+        || { echo "micrort: cmake failed, see $v/cmake.log" >&2; return 1; }
+    cmake --build "$bld" -j "$jobs" --target llama-server llama-cli llama-bench llama-perplexity llama-fit-params > "$v/build.log" 2>&1 \
+        || { echo "micrort: build failed (llama.cpp ${commit:0:7} may have changed an interface MicroRT uses), see $v/build.log" >&2; return 1; }
+    printf 'MICRORT_VERSION=%s\nBUILT_COMMIT=%s\nROCM=%s\nARCH=%s\nSRC=%s\nPATCH_SHA=%s\n' "$VERSION" "$commit" "$rocm" "$arch" "$dst" "$(patch_sha)" > "$v/install.env"
+}
+
+cmd_install() {
+    local rocm="" arch="" src="" jobs which=newest commit kg
+    jobs=$(default_jobs)
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --rocm) rocm=$2; shift 2;; --arch) arch=$2; shift 2;; --src) src=$2; shift 2;; -j) jobs=$2; shift 2;;
+            --latest) which=newest; shift;; --pinned) which=pinned; shift;;
+            *) die "install: unknown option $1";;
+        esac
+    done
+    need_tools
+    rocm=$(find_rocm "$rocm")
+    [ -n "$arch" ] || arch=$(detect_arch "$rocm")
+    [ -n "$arch" ] || die "could not detect the GPU; pass --arch (RX 6600/6600M/6650 XT: gfx1032, RX 6700 XT: gfx1031, RX 6800/6900: gfx1030)"
+    info "[1/3] found ROCm at $rocm, GPU $arch"
+    is_rdna2 "$arch" || info "WARNING: $arch is not RDNA2 (gfx1030-1036): MicroRT kernels will never run; you would get stock llama.cpp"
+    kg=$(newest_known_good); mkdir -p "$PREFIX"
+    if [ -n "$src" ]; then   # a local checkout: use the commit it is on
+        commit=$(git -C "$src" rev-parse HEAD 2>/dev/null) || die "--src $src is not a git checkout"
+    elif [ $which = pinned ]; then commit=$kg
+    else commit=$(latest_commit); [ -n "$commit" ] || { info "cannot reach GitHub's branch list; using the newest tested llama.cpp"; commit=$kg; }
+    fi
+    info "[2/3] llama.cpp ${commit:0:7}$(known_good | grep -qx "$commit" && echo ' (tested with this MicroRT release)' || echo ' (newest; not yet tested with this MicroRT release: run micrort check after)')"
+    if ! build_version "$commit" "$rocm" "$arch" "$jobs" "$src"; then
+        [ -z "$src" ] && [ "$commit" != "$kg" ] || die "install failed"
+        info "      falling back to the newest llama.cpp tested with this MicroRT release: ${kg:0:7}"
+        commit=$kg; build_version "$commit" "$rocm" "$arch" "$jobs" || die "install failed"
+    fi
+    ln -sfn "versions/${commit:0:12}" "$PREFIX/current"
+
+    mkdir -p "$LINK_DIR"; ln -sfn "$HERE/micrort" "$LINK_DIR/micrort"
+    info "[3/3] done. 'micrort' is linked in $LINK_DIR"
+    case ":$PATH:" in *":$LINK_DIR:"*) ;; *) info "      $LINK_DIR is not on your PATH: add  export PATH=\"$LINK_DIR:\$PATH\"  to ~/.bashrc";; esac
+    echo
+    echo "next:  micrort check   /path/to/model.gguf"
+    echo "       micrort compare /path/to/model.gguf"
+}
+
+self_update() {   # pull a newer MicroRT (CLI + patch + tested-versions list) when this copy is a git checkout
+    [ -d "$HERE/.git" ] || { info "MicroRT itself: not a git checkout ($HERE), skipping its update"; return 0; }
+    local old new
+    old=$(git -C "$HERE" rev-parse HEAD)
+    git -C "$HERE" fetch --quiet --depth 1 origin "$MICRORT_BRANCH" || { info "MicroRT itself: cannot reach its repository, skipping"; return 0; }
+    new=$(git -C "$HERE" rev-parse FETCH_HEAD)
+    [ "$old" = "$new" ] && { info "MicroRT itself: up to date ($VERSION)"; return 0; }
+    git -C "$HERE" checkout --quiet --force FETCH_HEAD || die "MicroRT update failed in $HERE"
+    info "MicroRT itself: updated ${old:0:7} -> ${new:0:7}; continuing with the new version"
+    MICRORT_SELF_UPDATED=1 exec "$HERE/micrort" update "$@"
+}
+
+cmd_update() {
+    local model="" self=1 llama=1 a args=("$@")
+    for a in "$@"; do case $a in --micrort-only) llama=0;; --llama-only) self=0;; -*) die "update: unknown option $a";; *) model=$a;; esac; done
+    [ $self = 1 ] && [ -z "${MICRORT_SELF_UPDATED:-}" ] && self_update "${args[@]}"
+    [ $llama = 1 ] || return 0
+    need_built
+    local cur=$BUILT_COMMIT cur_sha=${PATCH_SHA:-} new kg prev v
+    [ -z "$model" ] && [ -f "$PREFIX/last_model" ] && model=$(cat "$PREFIX/last_model")
+    [ -n "$model" ] && [ -f "$model" ] || die "usage: micrort update MODEL.gguf  (the new build is tested on this model before MicroRT switches to it)"
+    new=$(latest_commit); [ -n "$new" ] || die "cannot reach GitHub to find the newest llama.cpp"
+    if [ "$new" = "$cur" ] && [ "$cur_sha" = "$(patch_sha)" ]; then info "already on the newest llama.cpp (${cur:0:7}) with the current MicroRT code"; return 0; fi
+    try_version() {   # COMMIT: build next to the active one; switch only if it builds and passes check
+        local c=$1 name; name=${c:0:12}-$(patch_sha); v=$PREFIX/versions/$name   # own folder per llama.cpp + patch pair
+        [ "$(readlink "$PREFIX/current")" = "versions/$name" ] && { info "llama.cpp ${c:0:7} with this patch is already active"; return 0; }
+        info "active: llama.cpp ${cur:0:7}; building ${c:0:7} with MicroRT $VERSION next to it (the active one keeps working meanwhile)"
+        build_version "$c" "$ROCM" "$ARCH" "$(default_jobs)" "" "$name" || { rm -rf -- "$v"; return 1; }
+        info "testing the new build: micrort check $model"
+        MICRORT_VERSION_DIR=$v "$HERE/micrort" check "$model" || { rm -rf -- "$v"; echo "micrort: llama.cpp ${c:0:7} failed the check" >&2; return 1; }
+        prev=$(readlink "$PREFIX/current"); ln -sfn "versions/$(basename "$v")" "$PREFIX/current"; echo "$prev" > "$PREFIX/previous"
+        for d in "$PREFIX"/versions/*; do   # keep only the active and the previous version (each is ~400 MB)
+            case "versions/$(basename "$d")" in "versions/$(basename "$v")"|"$prev") ;; *) rm -rf -- "$d";; esac
+        done
+        info "switched to llama.cpp ${c:0:7}. 'micrort rollback' returns to ${cur:0:7}."
+    }
+    try_version "$new" && return 0
+    kg=$(newest_known_good)
+    if [ "$kg" != "$new" ] && { [ "$kg" != "$cur" ] || [ "$cur_sha" != "$(patch_sha)" ]; }; then
+        info "the newest llama.cpp does not work with MicroRT $VERSION yet; trying the newest tested one, ${kg:0:7}"
+        try_version "$kg" && return 0
+    fi
+    die "update stopped; still on llama.cpp ${cur:0:7}. A MicroRT release for the newer llama.cpp will be picked up by 'micrort update'."
+}
+
+cmd_rollback() {
+    [ -f "$PREFIX/previous" ] || die "no previous version to go back to"
+    local p c; p=$(cat "$PREFIX/previous"); c=$(readlink "$PREFIX/current")
+    [ -x "$PREFIX/$p/build/bin/llama-server" ] || die "the previous version ($p) is no longer there"
+    ln -sfn "$p" "$PREFIX/current"; echo "$c" > "$PREFIX/previous"
+    info "now on llama.cpp ${p#versions/} (was ${c#versions/}); 'micrort rollback' again to switch back"
+}
+
+cmd_version() {
+    need_built
+    echo "micrort $VERSION, llama.cpp ${BUILT_COMMIT:0:7}$(known_good | grep -qx "$BUILT_COMMIT" && echo ' (tested with this MicroRT release)' || echo ' (not in the tested list: micrort check / bench to confirm)'), GPU $ARCH"
+    [ "${PATCH_SHA:-}" = "$(patch_sha)" ] || echo "the installed build uses older MicroRT code: run 'micrort update'"
+    [ -f "$PREFIX/previous" ] && echo "previous: llama.cpp $(sed 's|versions/||' "$PREFIX/previous") ('micrort rollback')"
+    return 0
+}
+
+# ------------------------------------------------------------------------------------------------- model + defaults
+
+model_shape() {   # prints "n_head n_head_kv head_dim" from the GGUF header (pure Python, no packages needed)
+    python3 - "$1" <<'P'
+import struct, sys
+f = open(sys.argv[1], 'rb')
+def rd(fmt): return struct.unpack('<' + fmt, f.read(struct.calcsize('<' + fmt)))[0]
+def s(): return f.read(rd('Q')).decode('utf-8', 'replace')
+SZ = {0: 'B', 1: 'b', 2: 'H', 3: 'h', 4: 'I', 5: 'i', 6: 'f', 7: '?', 10: 'Q', 11: 'q', 12: 'd'}
+def val(t):
+    if t == 8: return s()
+    if t == 9:
+        et, n = rd('I'), rd('Q')
+        if et in SZ and n > 64: f.seek(n * struct.calcsize('<' + SZ[et]), 1); return None
+        return [val(et) for _ in range(n)]
+    return rd(SZ[t])
+assert f.read(4) == b'GGUF', 'not a GGUF file'
+rd('I'); rd('Q'); n = rd('Q'); kv = {}
+for _ in range(n):
+    k = s(); kv[k] = val(rd('I'))
+a = kv.get('general.architecture', '')
+def num(x):
+    if isinstance(x, list): x = max([v for v in x if v] or [0])
+    return int(x or 0)
+nh, nkv = num(kv.get(f'{a}.attention.head_count')), num(kv.get(f'{a}.attention.head_count_kv'))
+dh = num(kv.get(f'{a}.attention.key_length')) or (num(kv.get(f'{a}.embedding_length')) // nh if nh else 0)
+print(nh, nkv or nh, dh)
+P
+}
+
+# parse_args: MODEL (positional or -m), KV (auto), CTX, PORT, STOCK, DEPTHS, PF, TURNS, MAXT, EXTRA (after --)
+parse_args() {
+    MODEL=""; KV=auto; CTX=""; PORT=8080; STOCK=0; ALLOW_CPU=0; DEPTHS=0,8192,16384; PF=""; TURNS=5; MAXT=200; SAVE=""; EXTRA=()
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -m|--model) MODEL=$2; shift 2;; --kv) KV=$2; shift 2;; --ctx) CTX=$2; shift 2;; --port) PORT=$2; shift 2;;
+            --stock) STOCK=1; shift;; --allow-cpu) ALLOW_CPU=1; shift;; --depths) DEPTHS=$2; shift 2;; --prompt-file) PF=$2; shift 2;;
+            --turns) TURNS=$2; shift 2;; --max-tokens) MAXT=$2; shift 2;; --save) SAVE=$2; shift 2;;
+            --) shift; EXTRA=("$@"); break;;
+            -*) die "unknown option $1 (see micrort --help)";;
+            *) [ -z "$MODEL" ] || die "unexpected argument $1"; MODEL=$1; shift;;
+        esac
+    done
+    [ -n "$MODEL" ] || die "which model? usage: micrort <command> /path/to/model.gguf"
+    [ -f "$MODEL" ] || die "model not found: $MODEL"
+    read -r NH NKV DH < <(model_shape "$MODEL" 2>/dev/null || echo "0 0 0")
+    GQA=0; [ "$NKV" -gt 0 ] && GQA=$(( NH / NKV ))
+    if [ "$KV" = auto ]; then
+        if [ "$GQA" -ge 1 ] && [ "$GQA" -le 8 ] && [ "$DH" = 128 ]; then KV=q8_0; KV_WHY="8-bit chat memory (lets kernel 3 speed up long chats, halves its VRAM; --kv f16 to turn off)"
+        else KV=f16; KV_WHY="f16 chat memory (llama.cpp default; kernel 3 does not fit this model's shape)"; fi
+    else KV_WHY="chat memory $KV (your choice)"; fi
+    KVARGS=(); [ "$KV" != f16 ] && KVARGS=(-ctk "$KV" -ctv "$KV")
+    return 0
+}
+
+vram_mib() {   # "total free" of the GPU with the most VRAM (the discrete one on laptops with two GPUs)
+    local m=0 u=0 f v
+    for f in /sys/class/drm/card*/device/mem_info_vram_total; do
+        [ -r "$f" ] || continue; v=$(( $(cat "$f") / 1048576 ))
+        [ "$v" -gt "$m" ] && { m=$v; u=$(( $(cat "${f%_total}_used" 2>/dev/null || echo 0) / 1048576 )); }
+    done
+    echo "$m $(( m - u ))"
+}
+
+# fit_check WANT_CTX: ask llama.cpp's own memory planner (llama-fit-params) whether the model and WANT_CTX tokens of
+# chat memory fit in free VRAM. Sets CTX_USE and NGL; shrinks the context if that is enough; stops if the model itself
+# does not fit (unless --allow-cpu). The servers then run with -fit off: micrort already did the fitting. Leaves MICRORT_FIT_MARGIN (default 512) MiB free for the desktop.
+fit_check() {
+    local want=$1 out c ngl gb
+    CTX_USE=$want; NGL=99
+    [ -x "$BIN/llama-fit-params" ] || return 0
+    fit() { "$BIN/llama-fit-params" -m "$MODEL" -fa on "${KVARGS[@]}" -fitt "${MICRORT_FIT_MARGIN:-512}" "$@" 2>/dev/null | tail -1 || true; }
+    if [ "$want" = auto ]; then                    # the largest context that fits (capped by the model's own limit)
+        out=$(fit -fitc 4096)
+        c=$(grep -oE -- '-c [0-9]+' <<<"$out" | grep -oE '[0-9]+$' || true); ngl=$(grep -oE -- '-ngl -?[0-9]+' <<<"$out" | grep -oE -- '-?[0-9]+$' || true)
+        if [ -z "$ngl" ]; then CTX_USE=16384; return 0; fi    # planner unavailable: a safe default
+        if [ "$ngl" = -1 ]; then
+            CTX_USE=${c:-16384}
+            info "context: $CTX_USE tokens, the most your GPU holds with this model$([ "$KV" = f16 ] && echo ' (--kv q8_0 would fit about twice as much)') (--ctx N to choose)"
+            return 0
+        fi
+        want=4096                                  # does not fit even at 4096: fall through to the message below
+    fi
+    out=$(fit -c "$want")
+    ngl=$(grep -oE -- '-ngl -?[0-9]+' <<<"$out" | grep -oE -- '-?[0-9]+$' || true)
+    [ -n "$ngl" ] || return 0                     # planner unavailable: let llama.cpp decide at load time
+    [ "$ngl" = -1 ] && return 0                   # everything fits
+    out=$(fit -fitc 4096)                          # not at WANT_CTX: how much context does fit with all layers on the GPU?
+    c=$(grep -oE -- '-c [0-9]+' <<<"$out" | grep -oE '[0-9]+$' || true); ngl=$(grep -oE -- '-ngl -?[0-9]+' <<<"$out" | grep -oE -- '-?[0-9]+$' || true)
+    if [ "$ngl" = -1 ] && [ -n "$c" ]; then
+        CTX_USE=$(( c < want ? c : want ))
+        info "your GPU fits up to $c tokens of context with this model; using $CTX_USE instead of $want$([ "$KV" = f16 ] && echo ' (--kv q8_0 would fit about twice as much)')"
+        return 0
+    fi
+    gb=$(awk -v b="$(stat -c %s "$MODEL")" 'BEGIN { printf "%.1f", b / 1e9 }')
+    if [ "$ALLOW_CPU" = 1 ]; then
+        NGL=${ngl:-0}; CTX_USE=${c:-4096}
+        info "WARNING: only $NGL layers of this model fit in your GPU; the rest run on the CPU (much slower, and MicroRT only speeds up the GPU part). Context $CTX_USE."
+        return 0
+    fi
+    local tot fr; read -r tot fr < <(vram_mib)
+    die "this model does not fit in your GPU: the model file is $gb GB, your GPU has $tot MiB ($fr MiB free right now),
+  and even with 4096 tokens of context only ${ngl:-some} of its layers fit. If other programs are using the GPU, closing them frees memory.
+  options: a smaller quantization of the same model (e.g. Q3_K_M or IQ4_XS), a smaller model (7-9B at Q4_K_M fits in 8 GB),
+           or add --allow-cpu to run it anyway with the remaining layers on the CPU (much slower)"
+}
+
+# ------------------------------------------------------------------------------------------------------- commands
+
+cmd_check() {
+    need_built; parse_args "$@"; clean_env
+    info "llama.cpp ${BUILT_COMMIT:0:7} + MicroRT $VERSION ($BIN)"
+    if is_rdna2 "$ARCH"; then info "GPU $ARCH: RDNA2, supported"; else info "GPU $ARCH: not RDNA2, MicroRT stays off (stock llama.cpp)"; fi
+    info "model shape: $NH query heads, $NKV KV heads (GQA $GQA), head size $DH; using $KV_WHY"
+    fit_check 9216
+    [ "$NGL" = 99 ] || die "check needs the whole model on the GPU"
+    [ -n "${MICRORT_VERSION_DIR:-}" ] || readlink -f "$MODEL" > "$PREFIX/last_model"
+    info "which kernels this model uses (one 512-token prompt and 4 reply tokens at depth 8192):"
+    local log; log=$(mktemp)
+    GGML_MICRORT=1 GGML_MICRORT_LOG=1 "$BIN/llama-bench" -m "$MODEL" -ngl 99 -fa 1 "${KVARGS[@]}" -p 512 -n 4 -d 8192 -r 1 > /dev/null 2> "$log" || true
+    local k1 k2 k3
+    k1=$(grep -cE '^micrort(-kq)?: ' "$log" || true); k2=$(grep -c '^micrort-fa: ' "$log" || true); k3=$(grep -c '^micrort-dec: ' "$log" || true)
+    rm -f "$log"
+    local why2="" why3=""
+    { [ "$GQA" -lt 1 ] || [ "$GQA" -gt 8 ]; } && why2="GQA is $GQA, kernel 2 supports GQA 1-8"
+    [ -z "$why2" ] && [ "$DH" != 128 ] && [ "$DH" != 256 ] && why2="head size is $DH, kernel 2 supports 128 or 256"
+    { [ "$GQA" -lt 1 ] || [ "$GQA" -gt 8 ]; } && why3="GQA is $GQA, kernel 3 supports GQA 1-8"
+    [ -z "$why3" ] && [ "$DH" != 128 ] && why3="head size is $DH, kernel 3 supports only 128"
+    [ -z "$why3" ] && [ "$KV" != q8_0 ] && why3="chat memory is $KV, kernel 3 needs --kv q8_0"
+    printf '  kernel 1 (prompt matmul):        %s\n' "$([ "$k1" -gt 0 ] && echo "used ($k1 calls)" || echo 'not used (weights are not Q4_K/Q5_K/Q6_K?)')"
+    printf '  kernel 2 (prompt attention):     %s\n' "$([ "$k2" -gt 0 ] && echo "used ($k2 calls)" || echo "not used (${why2:-unsupported attention options})")"
+    printf '  kernel 3 (reply attention):      %s\n' "$([ "$k3" -gt 0 ] && echo "used ($k3 calls)" || echo "not used (${why3:-unsupported attention options})")"
+    echo "  => this model uses $(( (k1 > 0) + (k2 > 0) + (k3 > 0) )) of 3 MicroRT kernels"
+
+    info "accuracy vs stock llama.cpp (KL divergence of next-token probabilities, 4 x 2048 tokens):"
+    local txt base out; txt=$(mktemp); base=$(mktemp); out=$(mktemp)
+    cat "$SRC"/README.md "$SRC"/docs/*.md "$SRC"/docs/*/*.md 2>/dev/null > "$txt"
+    GGML_MICRORT=0 "$BIN/llama-perplexity" -m "$MODEL" -f "$txt" -c 2048 --chunks 4 -ngl 99 -fa on "${KVARGS[@]}" --kl-divergence-base "$base" > /dev/null 2>&1 \
+        || { rm -f "$txt" "$base" "$out"; die "stock perplexity run failed"; }
+    GGML_MICRORT=1 "$BIN/llama-perplexity" -m "$MODEL" -f "$txt" -c 2048 --chunks 4 -ngl 99 -fa on "${KVARGS[@]}" --kl-divergence-base "$base" --kl-divergence > "$out" 2>&1 \
+        || { rm -f "$txt" "$base" "$out"; die "MicroRT perplexity run failed"; }
+    local kld top
+    kld=$(grep -E 'Mean +KLD' "$out" | grep -oE '[0-9]+\.[0-9]+' | head -1 || true); top=$(grep -E 'Same top p' "$out" | grep -oE '[0-9]+\.[0-9]+' | head -1 || true)
+    rm -f "$txt" "$base" "$out"
+    echo "  mean KLD $kld, same top token ${top}%   (for scale: stock vs itself with a different batch size: KLD 0.0007, 99.0%)"
+    if awk -v k="$kld" -v t="$top" 'BEGIN { exit !(k <= 0.02 && t >= 97.0) }'; then info "check PASSED"; else info "check FAILED: outputs differ more than expected; use --stock and report it"; exit 1; fi
+    echo; echo "next:  micrort compare $MODEL      (or: micrort chat / micrort serve $MODEL)"
+}
+
+cmd_bench() {
+    need_built; parse_args "$@"; clean_env
+    local maxd; maxd=$(tr ',' '\n' <<<"$DEPTHS" | sort -n | tail -1)
+    fit_check $(( maxd + 1024 ))
+    [ "$NGL" = 99 ] || die "bench needs the whole model on the GPU"
+    if [ "$CTX_USE" -lt $(( maxd + 1024 )) ]; then
+        DEPTHS=$(tr ',' '\n' <<<"$DEPTHS" | awk -v m=$(( CTX_USE - 1024 )) '$1 <= m' | paste -sd, -)
+        [ -n "$DEPTHS" ] || die "not enough VRAM for any of the requested depths"
+        info "measuring depths $DEPTHS only (larger ones do not fit in VRAM)"
+    fi
+    info "stock llama.cpp vs llama.cpp + MicroRT, same binary, warm-up then mirrored order (stock, MicroRT, MicroRT, stock); depths $DEPTHS; $KV_WHY (a few minutes per depth)"
+    local d; d=$(mktemp -d)
+    # warm-up, not counted: after a pause the GPU needs a few seconds of load to reach full clock
+    "$BIN/llama-bench" -m "$MODEL" -ngl 99 -fa 1 "${KVARGS[@]}" -p 512 -n 128 -r 3 > /dev/null 2>&1 || true
+    local rep=0 on
+    for on in 0 1 1 0; do                          # mirrored order: a slow drift (temperature) hits both sides equally
+        rep=$(( rep + 1 ))
+        GGML_MICRORT=$on "$BIN/llama-bench" -m "$MODEL" -ngl 99 -fa 1 "${KVARGS[@]}" -p 512 -n 64 -d "$DEPTHS" -r 3 -o csv > "$d/on${on}_r$rep.csv" 2> /dev/null \
+            || { rm -rf "$d"; die "llama-bench failed (MICRORT=$on)"; }
+    done
+    python3 - "$d" <<'P'
+import csv, glob, collections, sys
+r = collections.defaultdict(list)
+for f in glob.glob(f'{sys.argv[1]}/*.csv'):
+    on = f.split('/')[-1][2]
+    for row in csv.DictReader(open(f)):
+        t = 'prompt (pp512)' if int(row['n_gen']) == 0 else 'reply (tg64)'
+        r[(t, int(row['n_depth']), on)].append(float(row['avg_ts']))
+print(f"\n{'':16} {'chat depth':>10} {'stock t/s':>10} {'MicroRT t/s':>12} {'speedup':>8}")
+for t in ('prompt (pp512)', 'reply (tg64)'):
+    for d in sorted({k[1] for k in r if k[0] == t}):
+        a, b = r[(t, d, '0')], r[(t, d, '1')]
+        a, b = sum(a) / len(a), sum(b) / len(b)
+        print(f"{t:16} {d:10} {a:10.1f} {b:12.1f} {b / a:7.2f}x")
+P
+    rm -rf "$d"
+}
+
+cmd_compare() {
+    need_built; parse_args "$@"; clean_env
+    local ctx port=${MICRORT_PORT:-8099}
+    fit_check "${CTX:-32768}"; ctx=$CTX_USE
+    PF_TMP=""
+    if [ -z "$PF" ]; then
+        PF_TMP=$(mktemp); PF=$PF_TMP
+        # (python, not cat | head: head closing the pipe early makes cat fail under pipefail)
+        python3 -c 'import sys; sys.stdout.write("".join(open(f, errors="replace").read() for f in sys.argv[1:])[:40000])' \
+            "$SRC/docs/build.md" "$SRC/tools/server/README.md" > "$PF_TMP" || die "cannot read the sample document from $SRC"
+        info "no --prompt-file given: using a ~10k-token sample of llama.cpp's docs"
+    fi
+    [ -f "$PF" ] || die "prompt file not found: $PF"
+    curl -sf "localhost:$port/health" >/dev/null 2>&1 && die "port $port is busy (set MICRORT_PORT)"
+    info "$KV_WHY; context $ctx; $TURNS turns, up to $MAXT reply tokens each, greedy"
+    CMP_DIR=$(mktemp -d); CMP_PID=""; local d=$CMP_DIR pid=""
+    # globals: the EXIT trap runs after this function's locals are gone (set -u)
+    trap '[ -n "${CMP_PID:-}" ] && kill -INT "$CMP_PID" 2>/dev/null; wait 2>/dev/null; [ -n "${CMP_DIR:-}" ] && rm -rf -- "$CMP_DIR"; [ -n "${PF_TMP:-}" ] && rm -f -- "$PF_TMP"; true' EXIT
+    for on in 0 1; do
+        info "$([ $on = 0 ] && echo 'stock llama.cpp' || echo 'llama.cpp + MicroRT'): starting llama-server"
+        GGML_MICRORT=$on "$BIN/llama-server" -m "$MODEL" -ngl "$NGL" -fa on -fit off -np 1 -c "$ctx" --reasoning-budget 0 --port "$port" "${KVARGS[@]}" > "$d/server$on.log" 2>&1 & pid=$!; CMP_PID=$pid
+        local t; for t in $(seq 1 240); do curl -sf "localhost:$port/health" >/dev/null 2>&1 && break; kill -0 $pid 2>/dev/null || die "server failed, see log: $(tail -3 "$d/server$on.log")"; sleep 1; done
+        python3 - "$port" "$PF" "$TURNS" "$MAXT" "$d/run$on.json" <<'P' || die "chat run failed"
+import json, sys, time, urllib.request
+port, pf, turns, maxt, out = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]
+follow = ["Summarize the key points.", "What are the main open questions or risks?", "Give three concrete examples from the text.",
+          "Explain the most technical part in simple terms.", "Write a short conclusion.", "What would you ask the author?",
+          "List any numbers or measurements mentioned.", "What is missing from the text?"]
+# warm-up, not measured: after a pause the GPU needs a few seconds of load to reach full clock (same for both servers)
+for _ in range(2):
+    wb = {"messages": [{"role": "user", "content": "Count the words in this sentence. " * 60}], "max_tokens": 128, "temperature": 0, "cache_prompt": False}
+    urllib.request.urlopen(urllib.request.Request(f"http://localhost:{port}/v1/chat/completions", json.dumps(wb).encode(), {"Content-Type": "application/json"}), timeout=600).read()
+msgs = [{"role": "user", "content": open(pf, errors="replace").read() + "\n\nQuestion: what is this text about? Answer in detail."}]
+res = []
+for i in range(turns):
+    if i > 0: msgs.append({"role": "user", "content": follow[(i - 1) % len(follow)]})
+    body = {"messages": msgs, "max_tokens": maxt, "temperature": 0, "top_k": 1, "seed": 1, "cache_prompt": True}
+    t0 = time.time()
+    r = json.loads(urllib.request.urlopen(urllib.request.Request(f"http://localhost:{port}/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"}), timeout=3600).read())
+    wall = time.time() - t0
+    tm = r.get("timings", {}); text = r["choices"][0]["message"]["content"]
+    msgs.append({"role": "assistant", "content": text})
+    res.append({"question": msgs[-2]["content"] if i > 0 else "Question: what is this text about? Answer in detail.", "prompt_n": tm.get("prompt_n"), "wait_s": tm.get("prompt_ms", 0) / 1e3, "gen_n": tm.get("predicted_n"), "gen_tps": tm.get("predicted_per_second"), "wall_s": wall, "text": text})
+    print(f"  turn {i + 1}: {tm.get('prompt_n')} new prompt tokens, first word after {tm.get('prompt_ms', 0) / 1e3:.2f} s, reply {tm.get('predicted_per_second', 0):.1f} t/s")
+json.dump(res, open(out, "w"))
+P
+        kill -INT $pid 2>/dev/null; wait $pid 2>/dev/null || true; pid=""; CMP_PID=""; sleep 3
+    done
+    python3 - "$d/run0.json" "$d/run1.json" <<'P'
+import json, sys
+a, b = (json.load(open(f)) for f in sys.argv[1:3])
+print(f"\n{'turn':>4} {'new tokens':>10} {'first word: stock':>18} {'MicroRT':>8} {'reply t/s: stock':>17} {'MicroRT':>8}  replies")
+for i, (x, y) in enumerate(zip(a, b)):
+    same = "same" if x["text"] == y["text"] else "differ"
+    print(f"{i + 1:4} {x['prompt_n']:10} {x['wait_s']:17.2f}s {y['wait_s']:7.2f}s {x['gen_tps']:17.1f} {y['gen_tps']:8.1f}  {same}")
+wa, wb = sum(x["wait_s"] for x in a), sum(y["wait_s"] for y in b)
+ta, tb = sum(x["wall_s"] for x in a), sum(y["wall_s"] for y in b)
+print(f"\ntotal waiting for first words: stock {wa:.1f} s, MicroRT {wb:.1f} s ({100 * (wb / wa - 1):+.0f}%)")
+print(f"total chat time:               stock {ta:.1f} s, MicroRT {tb:.1f} s ({100 * (tb / ta - 1):+.0f}%)")
+n = next((i for i, (x, y) in enumerate(zip(a, b)) if x["text"] != y["text"]), len(a))
+print(f"replies identical for the first {n} of {len(a)} turns")
+if n < len(a):
+    wa_, wb_ = a[n]["text"].split(), b[n]["text"].split()
+    k = next((i for i, (x, y) in enumerate(zip(wa_, wb_)) if x != y), min(len(wa_), len(wb_)))
+    print(f"  turn {n + 1} replies split after {k} identical words; later turns then differ because the chat history differs.")
+    print("  Expected: MicroRT adds up numbers in a different order, so near-tie words can flip (changing stock's -ub does the same).")
+P
+    if [ -n "$SAVE" ]; then
+        mkdir -p "$SAVE"
+        python3 - "$d/run0.json" "$d/run1.json" "$SAVE" "$PF" "$MODEL" <<'P'
+import json, os, sys
+r0, r1, out, pf, model = sys.argv[1:6]
+for name, f, label in (("stock.md", r0, "stock llama.cpp"), ("micrort.md", r1, "llama.cpp + MicroRT")):
+    with open(os.path.join(out, name), "w") as o:
+        o.write(f"# {label}\n\nModel: {os.path.basename(model)}. Document: {os.path.basename(pf)} (pasted in full as turn 1, then the question). Greedy.\n")
+        for i, t in enumerate(json.load(open(f))):
+            o.write(f"\n## Turn {i + 1}: {t['question']}\n\n*first word after {t['wait_s']:.2f} s, {t['gen_n']} tokens at {t['gen_tps']:.1f} t/s*\n\n{t['text']}\n")
+P
+        info "saved both conversations: $SAVE/stock.md and $SAVE/micrort.md (e.g. open them side by side, or: diff -y $SAVE/stock.md $SAVE/micrort.md | less)"
+    fi
+}
+
+cmd_chat_serve() {   # chat|serve with good defaults
+    local what=$1; shift; need_built; parse_args "$@"; clean_env
+    local ctx on=$(( 1 - STOCK ))
+    fit_check "${CTX:-auto}"; ctx=$CTX_USE
+    info "$([ $on = 1 ] && echo 'MicroRT on' || echo 'MicroRT OFF (stock llama.cpp)'); $KV_WHY; context $ctx"
+    if [ "$what" = serve ]; then
+        info "OpenAI-compatible API and web chat at http://localhost:$PORT  (Ctrl-C to stop)"
+        GGML_MICRORT=$on exec "$BIN/llama-server" -m "$MODEL" -ngl "$NGL" -fa on -fit off -np 1 -c "$ctx" --port "$PORT" "${KVARGS[@]}" "${EXTRA[@]}"
+    else
+        GGML_MICRORT=$on exec "$BIN/llama-cli" -m "$MODEL" -ngl "$NGL" -fa on -fit off -c "$ctx" "${KVARGS[@]}" "${EXTRA[@]}"
+    fi
+}
+
+cmd_run() {   # plain passthrough, no defaults
+    local tool=$1; shift; need_built; local on=1
+    [ "${1:-}" = "--stock" ] && { on=0; shift; }
+    [ "${1:-}" = "--" ] && shift
+    clean_env
+    GGML_MICRORT=$on exec "$BIN/$tool" "$@"
+}
+
+cmd_env() {
+    cat <<'EOF'
+GGML_MICRORT=1            MicroRT on (chat/serve/server/cli set it; --stock sets 0)
+GGML_MICRORT_FA=0         turn off kernel 2 (prompt attention) only
+GGML_MICRORT_DEC=0        turn off kernel 3 (reply attention) only
+GGML_MICRORT_MIN_N=48     smallest prompt batch for kernel 1
+GGML_MICRORT_FA_MIN_N=64  smallest prompt batch for kernel 2
+GGML_MICRORT_DEC_MIN_L=6144  shortest KV cache for kernel 3
+GGML_MICRORT_LOG=1        print every operation MicroRT takes
+EOF
+}
+
+cmd_uninstall() {
+    [ -d "$PREFIX" ] || { info "nothing installed at $PREFIX"; return; }
+    case $(readlink -f "$PREFIX") in /|"$HOME"|"$(readlink -f "$HOME")") die "refusing to remove $PREFIX";; esac
+    [ -f "$PREFIX/current/install.env" ] || ls "$PREFIX"/versions/*/install.env >/dev/null 2>&1 || die "$PREFIX does not look like a MicroRT install; not removing it"
+    read -r -p "remove $PREFIX (all llama.cpp versions + builds) and the micrort link? [y/N] " a
+    [ "$a" = y ] || [ "$a" = Y ] || { info "kept"; return; }
+    rm -rf -- "$PREFIX"
+    if [ -L "$LINK_DIR/micrort" ] && [ "$(readlink -f "$LINK_DIR/micrort")" = "$HERE/micrort" ]; then rm -f -- "$LINK_DIR/micrort"; fi
+    info "removed $PREFIX"
+}
+
+case ${1:-} in
+    install)   shift; cmd_install "$@";;
+    check)     shift; cmd_check "$@";;
+    bench)     shift; cmd_bench "$@";;
+    compare)   shift; cmd_compare "$@";;
+    update)    shift; cmd_update "$@";;
+    rollback)  cmd_rollback;;
+    version)   cmd_version;;
+    chat)      shift; cmd_chat_serve chat "$@";;
+    serve)     shift; cmd_chat_serve serve "$@";;
+    server)    shift; cmd_run llama-server "$@";;
+    cli)       shift; cmd_run llama-cli "$@";;
+    env)       cmd_env;;
+    uninstall) cmd_uninstall;;
+    -h|--help|help|"") usage;;
+    *) usage; exit 1;;
+esac

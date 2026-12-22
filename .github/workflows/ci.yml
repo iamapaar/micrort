@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "0 6 * * *"   # daily: does the patch still fit the newest llama.cpp?
+  workflow_dispatch:
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Shell syntax
+        run: bash -n micrort && bash -n install.sh
+      - name: ShellCheck (errors only)
+        run: shellcheck -S error micrort install.sh
+      - name: Generated kernel blocks match the generator
+        run: python3 tools/gen_fa_blocks.py | diff -u - src/ggml-cuda/micrort-fa-blocks.h
+
+  llama-compat:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply the hooks to the newest llama.cpp
+        run: |
+          git clone --depth 1 https://github.com/ggml-org/llama.cpp llama.cpp
+          cd llama.cpp
+          echo "llama.cpp $(git rev-parse --short HEAD)"
+          if git apply --check ../patches/micrort-hooks.patch; then echo "exact apply: OK"
+          elif patch -p1 -F3 --dry-run -s -f < ../patches/micrort-hooks.patch; then echo "apply with fuzz: OK (micrort install handles this)"
+          else echo "::error::the hooks patch no longer applies to the newest llama.cpp"; exit 1
+          fi

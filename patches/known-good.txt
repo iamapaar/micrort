@@ -1,0 +1,6 @@
+# llama.cpp commits that this MicroRT release is known to apply to, build on and pass the tests on (newest last).
+# `micrort install` falls back to the last line if the newest llama.cpp does not work; releases append to this list.
+0e66caddc718cfabf35b7c04c4097a8cfa26eb4e  2026-12-21  fresh install, check (Llama-3.1-8B), test-backend-ops
+35af7e78df2b709f48536c5b9d518ae0e123360b  2026-12-22  applies with fuzz; test-backend-ops FA+MUL_MAT, check on 8 models, full benchmarks
+a1798caa4710c4e0a59bdad63f2e8aae69e1b65f  2026-12-22  applies with fuzz; fresh install, update from 35af7e7, check (Qwen3-8B)
+e251ff1fd3fb062bd2c7dda9d0c228039f1b06b8  2026-12-22  hooks apply with fuzz; fresh install from the src/ layout, check (Qwen3-8B)
