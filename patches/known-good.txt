@@ -4,3 +4,4 @@
 35af7e78df2b709f48536c5b9d518ae0e123360b  2026-12-22  applies with fuzz; test-backend-ops FA+MUL_MAT, check on 8 models, full benchmarks
 a1798caa4710c4e0a59bdad63f2e8aae69e1b65f  2026-12-22  applies with fuzz; fresh install, update from 35af7e7, check (Qwen3-8B)
 e251ff1fd3fb062bd2c7dda9d0c228039f1b06b8  2026-12-22  hooks apply with fuzz; fresh install from the src/ layout, check (Qwen3-8B)
+96585a55b40f7262bffabb0093e13ed3de24f4e7  2026-12-28  applies with fuzz; test-backend-ops FA+MUL_MAT, check on 8 models (Gemma-3-4B and Qwen2.5-3B against the CPU), full benchmarks

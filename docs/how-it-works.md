@@ -27,7 +27,8 @@ Code shared by the kernels (the RDNA2 build guard, environment switches, and the
 
 **Problem.** When generating, one new token attends to all L cached keys. This is purely memory-bound: every K/V byte
 is used once. Stock's vector flash-attention kernel moves about 5× the KV bytes through the memory fabric
-(179 MB per call for 36 MB of KV at 16k context). The goal is to read each byte once, at full bandwidth.
+(about 180 MB per call for 36 MB of KV at 16k context, measured on llama.cpp `96585a5`). The goal is to read each byte once, at
+full bandwidth; kernel 3 moves 37 MB.
 
 **Data flow.** One workgroup handles one KV head `hk`, one head group `hg` and one key range `[jb, je)`.
 

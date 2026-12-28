@@ -5,7 +5,7 @@
 | Command | What it does |
 |---|---|
 | `micrort install [options]` | Find ROCm and the GPU, download llama.cpp, apply MicroRT, build |
-| `micrort check MODEL` | Show the model's shape, which kernels it uses, and accuracy vs stock (~1 min) |
+| `micrort check MODEL` | Show the model's shape, which kernels it uses, and accuracy vs stock (~1 min; see [Accuracy check](#accuracy-check)) |
 | `micrort compare MODEL` | Run the same multi-turn chat on stock and on MicroRT, and compare timings (~3 min) |
 | `micrort bench MODEL` | Prompt and reply speed at several context depths, stock vs MicroRT (llama-bench) |
 | `micrort chat MODEL` | Terminal chat with good defaults |
@@ -42,8 +42,8 @@ Add `--stock` to `chat`, `serve`, `server` or `cli` to run the same command with
 - **GPU offload and flash attention:** all layers on the GPU (`-ngl 99`) and `-fa on`.
 - **KV cache:** 8-bit (`q8_0`) when the model can use kernel 3, otherwise llama.cpp's default (f16). Override with
   `--kv f16` or `--kv q8_0`. The 8-bit cache also halves its memory.
-- **Context:** `chat` and `serve` use the largest context that fits on the GPU (about 30k tokens for an 8B Q4_K_M
-  model on 8 GB with the 8-bit cache). `compare` uses 32768. Override with `--ctx N`.
+- **Context:** `chat` and `serve` use the largest context that fits on the GPU (up to about 35k tokens for an 8B
+  Q4_K_M model on 8 GB with the 8-bit cache). `compare` uses 32768. Override with `--ctx N`.
 - **Other llama.cpp options** go after `--`, for example `micrort serve MODEL -- --temp 0.7`.
 
 ## Memory fit check
@@ -59,6 +59,16 @@ whether the model and context fit in free GPU memory:
   slower; MicroRT only accelerates the GPU part.
 
 The planner leaves 512 MiB free for the desktop. Set `MICRORT_FIT_MARGIN` (MiB) to change that.
+
+## Accuracy check
+
+`micrort check` runs the same text (4 × 2048 tokens) through stock and MicroRT and compares the next-token
+probabilities. It passes when the mean KL divergence is at most 0.02 and the top token agrees at least 97% of the time.
+
+A larger difference does not show which side is off, because llama.cpp's own kernels change too. In that case `check`
+also runs the model on the CPU, which is separate code, and measures how far stock and MicroRT each are from it.
+MicroRT passes if it is close to the CPU and not clearly further away than stock. This takes a few more minutes and
+needs enough free RAM for the model.
 
 ## Comparing with stock
 

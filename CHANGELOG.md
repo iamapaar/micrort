@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **`micrort check`:** if MicroRT and stock differ more than usual, both are now compared with the CPU. Before, a mistake in
+  stock llama.cpp counted as a MicroRT failure.
+- **Benchmarks:** every result is now from one llama.cpp version, `96585a5` (2026-12-27): 8 models, accuracy against the
+  CPU, whole tasks, quantization and routing thresholds.
+
 ## v0.1.0 (2026-12-22)
 
 First release.

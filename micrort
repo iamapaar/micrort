@@ -30,7 +30,8 @@ micrort $VERSION -- llama.cpp accelerator for AMD RDNA2 GPUs (gfx1030-1036)
 
 getting started:
   micrort install                 find ROCm and your GPU, download llama.cpp, apply MicroRT, build (~10 min)
-  micrort check   MODEL.gguf      which MicroRT kernels this model uses + accuracy vs stock (~1 min)
+  micrort check   MODEL.gguf      which MicroRT kernels this model uses + accuracy vs stock (~1 min; if they differ more
+                                  than usual, the CPU decides which one is off: a few minutes more)
   micrort compare MODEL.gguf      stock vs MicroRT side by side: a document chat, time to first word, reply speed
   micrort chat    MODEL.gguf      chat in the terminal (MicroRT on)
   micrort serve   MODEL.gguf      OpenAI-compatible server + web chat on http://localhost:8080 (MicroRT on)
@@ -401,17 +402,32 @@ cmd_check() {
     echo "  => this model uses $(( (k1 > 0) + (k2 > 0) + (k3 > 0) )) of 3 MicroRT kernels"
 
     info "accuracy vs stock llama.cpp (KL divergence of next-token probabilities, 4 x 2048 tokens):"
-    local txt base out; txt=$(mktemp); base=$(mktemp); out=$(mktemp)
+    local txt base run out kld top skld stop; txt=$(mktemp); base=$(mktemp)    # base: up to 2 GB, so also removed on Ctrl-C
+    # shellcheck disable=SC2064
+    trap "rm -f -- '$txt' '$base'" EXIT
     cat "$SRC"/README.md "$SRC"/docs/*.md "$SRC"/docs/*/*.md 2>/dev/null > "$txt"
-    GGML_MICRORT=0 "$BIN/llama-perplexity" -m "$MODEL" -f "$txt" -c 2048 --chunks 4 -ngl 99 -fa on "${KVARGS[@]}" --kl-divergence-base "$base" > /dev/null 2>&1 \
-        || { rm -f "$txt" "$base" "$out"; die "stock perplexity run failed"; }
-    GGML_MICRORT=1 "$BIN/llama-perplexity" -m "$MODEL" -f "$txt" -c 2048 --chunks 4 -ngl 99 -fa on "${KVARGS[@]}" --kl-divergence-base "$base" --kl-divergence > "$out" 2>&1 \
-        || { rm -f "$txt" "$base" "$out"; die "MicroRT perplexity run failed"; }
-    local kld top
-    kld=$(grep -E 'Mean +KLD' "$out" | grep -oE '[0-9]+\.[0-9]+' | head -1 || true); top=$(grep -E 'Same top p' "$out" | grep -oE '[0-9]+\.[0-9]+' | head -1 || true)
-    rm -f "$txt" "$base" "$out"
-    echo "  mean KLD $kld, same top token ${top}%   (for scale: stock vs itself with a different batch size: KLD 0.0007, 99.0%)"
-    if awk -v k="$kld" -v t="$top" 'BEGIN { exit !(k <= 0.02 && t >= 97.0) }'; then info "check PASSED"; else info "check FAILED: outputs differ more than expected; use --stock and report it"; exit 1; fi
+    run=("$BIN/llama-perplexity" -m "$MODEL" -f "$txt" -c 2048 --chunks 4 -fa on "${KVARGS[@]}" --kl-divergence-base "$base")
+    distance() {   # ON: "mean-KLD same-top-token%" of MicroRT (1) or stock (0) against the reference in $base
+        local out; out=$(GGML_MICRORT=$1 "${run[@]}" -ngl 99 --kl-divergence 2>&1) || return 1
+        awk '/^Mean +KLD:/ { k = $3 } /^Same top p:/ { t = $4 }    # numbers only: broken output (nan) must not pass
+             END { if (k !~ /^-?[0-9.]+$/ || t !~ /^[0-9.]+$/) exit 1; print k, t }' <<<"$out"
+    }
+    GGML_MICRORT=0 "${run[@]}" -ngl 99 > /dev/null 2>&1 || die "stock perplexity run failed"
+    out=$(distance 1) || die "MicroRT perplexity run failed"
+    read -r kld top <<<"$out"
+    echo "  mean KLD $kld, same top token ${top}%   (for scale: stock vs itself with a different batch size: KLD 0.0010, 98.9%)"
+    if awk -v k="$kld" -v t="$top" 'BEGIN { exit !(k <= 0.02 && t >= 97.0) }'; then info "check PASSED"
+    else
+        # A difference does not say which side is off, and stock kernels change too. The CPU backend is separate code, so it can tell.
+        info "that is more than usual. Which one is off? Comparing both with the same model on the CPU (a few minutes):"
+        HIP_VISIBLE_DEVICES=-1 "${run[@]}" -ngl 0 > /dev/null 2>&1 || die "check FAILED: MicroRT and stock differ more than expected, and the CPU run failed; use --stock and report it"
+        out=$(distance 0) && read -r skld stop <<<"$out" && out=$(distance 1) && read -r kld top <<<"$out" || die "comparing with the CPU failed"
+        echo "  stock vs CPU:   mean KLD $skld, same top token ${stop}%"
+        echo "  MicroRT vs CPU: mean KLD $kld, same top token ${top}%"
+        if awk -v k="$kld" -v t="$top" -v sk="$skld" -v st="$stop" 'BEGIN { exit !(k <= 0.05 && k <= 1.25 * sk && t >= st - 0.5) }'; then    # healthy models: 0.002-0.04, depending on model and text
+            info "check PASSED: MicroRT is as close to the CPU as stock is, or closer"
+        else info "check FAILED: MicroRT is too far from the CPU; please report it (--stock turns MicroRT off)"; exit 1; fi
+    fi
     echo; echo "next:  micrort compare $MODEL      (or: micrort chat / micrort serve $MODEL)"
 }
 
